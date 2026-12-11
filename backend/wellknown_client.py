@@ -13,9 +13,9 @@ import httpx
 
 from backend.config import settings
 
-WELLKNOWN_TIMEOUT_SECONDS = 6.0
-WELLKNOWN_SUBMIT_TIMEOUT_SECONDS = 25.0
-LIVE_CACHE_TTL_SECONDS = 45.0
+WELLKNOWN_TIMEOUT_SECONDS = 12.0
+WELLKNOWN_SUBMIT_TIMEOUT_SECONDS = 15.0
+LIVE_CACHE_TTL_SECONDS = 120.0
 
 
 def compute_tool_surface_sha256(tools: list[dict[str, Any]]) -> str:
@@ -180,7 +180,7 @@ class WellknownClient:
             }
 
     async def probe_agent(self, handle_or_id: str, bypass_cache: bool = False) -> dict[str, Any]:
-        """Fetch live agent tool surface via pooled HTTP keepalive, with 45s TTL live-only cache."""
+        """Fetch live agent tool surface and search metadata in parallel, with 120s TTL live-only cache."""
         t0 = time.perf_counter()
         if not bypass_cache:
             cached = self._probe_cache.get(handle_or_id)
@@ -197,35 +197,40 @@ class WellknownClient:
         last_error: str | None = None
 
         try:
-            try:
-                tools_resp = await self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}/tools")
-                tools_status = tools_resp.status_code
-                if tools_status == 200:
-                    tools_data = tools_resp.json()
-            except Exception as exc:
-                last_error = f"{type(exc).__name__}: {exc}".strip(": ")
+            import asyncio
 
-            # Fast fallback to /api/v1/search if /tools didn't return 200
-            if tools_status != 200:
-                try:
-                    search_resp = await self._request(
-                        "GET",
-                        f"{self.base_url}/api/v1/search",
-                        params={"q": handle_or_id, "limit": 3},
-                    )
-                    search_status = search_resp.status_code
-                    if search_status == 200:
-                        for candidate in search_resp.json().get("results") or []:
-                            if candidate.get("handle") == handle_or_id or candidate.get("id") == handle_or_id:
-                                search_hit = candidate
-                                break
-                        if not search_hit and (search_resp.json().get("results") or []):
-                            first = search_resp.json()["results"][0]
-                            if handle_or_id.lower() in str(first.get("handle", "")).lower():
-                                search_hit = first
-                except Exception as exc:
-                    err_msg = f"{type(exc).__name__}: {exc}".strip(": ")
-                    last_error = f"{last_error}; {err_msg}" if last_error else err_msg
+            tools_res, search_res = await asyncio.gather(
+                self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}/tools"),
+                self._request(
+                    "GET",
+                    f"{self.base_url}/api/v1/search",
+                    params={"q": handle_or_id, "status": "live", "limit": 3},
+                ),
+                return_exceptions=True,
+            )
+
+            if isinstance(tools_res, Exception):
+                last_error = f"{type(tools_res).__name__}: {tools_res}".strip(": ")
+            else:
+                tools_status = tools_res.status_code
+                if tools_status == 200:
+                    tools_data = tools_res.json()
+
+            if isinstance(search_res, Exception):
+                err_msg = f"{type(search_res).__name__}: {search_res}".strip(": ")
+                last_error = f"{last_error}; {err_msg}" if last_error else err_msg
+            else:
+                search_status = search_res.status_code
+                if search_status == 200:
+                    results = search_res.json().get("results") or []
+                    for candidate in results:
+                        if candidate.get("handle") == handle_or_id or candidate.get("id") == handle_or_id:
+                            search_hit = candidate
+                            break
+                    if not search_hit and results:
+                        first = results[0]
+                        if handle_or_id.lower() in str(first.get("handle", "")).lower():
+                            search_hit = first
 
             ms = round((time.perf_counter() - t0) * 1000, 1)
 

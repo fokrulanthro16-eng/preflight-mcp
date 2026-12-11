@@ -30,6 +30,7 @@ class PreflightRequest(BaseModel):
     dry_run_in_sandbox: bool = Field(default=True)
     scenario_id: str | None = Field(default=None)
     caller_agent: str = Field(default="autonomous-agent-01")
+    ledger_snapshot: list[dict[str, Any]] | None = Field(default=None)
 
 
 class MatchedRule(BaseModel):
@@ -101,9 +102,18 @@ class SandboxTelemetry(BaseModel):
 
 
 class AirlockDecisionRequest(BaseModel):
+    receipt_id: str | None = Field(default=None)
     decision: Literal["DENY", "APPROVE"]
     reviewer: str = Field(default="security-operator", min_length=1, max_length=80)
     note: str = Field(default="", max_length=500)
+    receipt_snapshot: dict[str, Any] | None = Field(default=None)
+    ledger_snapshot: list[dict[str, Any]] | None = Field(default=None)
+
+
+class LedgerSnapshotRequest(BaseModel):
+    receipt_id: str | None = Field(default=None)
+    receipt_snapshot: dict[str, Any] | None = Field(default=None)
+    ledger_snapshot: list[dict[str, Any]] | None = Field(default=None)
 
 
 class WellknownWebhookEvent(BaseModel):
@@ -133,3 +143,6 @@ class PreflightResponse(BaseModel):
     act: SandboxTelemetry
     stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
     total_ms: float = 0.0
+    receipt: dict[str, Any] | None = None
+    airlock_item: dict[str, Any] | None = None
+    wire_events: list[dict[str, Any]] = Field(default_factory=list)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +37,21 @@ class Settings(BaseSettings):
     SANDCOVERY_DEFAULT_TTL: int = 120
 
     GEMINI_API_KEY: str = ""
+
+    @field_validator(
+        "ALLOWED_ORIGINS",
+        "WELLKNOWN_BASE_URL",
+        "WELLKNOWN_API_KEY",
+        "WELLKNOWN_WEBHOOK_SECRET",
+        "SANDCOVERY_BASE_URL",
+        "SANDCOVERY_API_KEY",
+        "SANDCOVERY_DEFAULT_SLUG",
+        "GEMINI_API_KEY",
+        mode="before",
+    )
+    @classmethod
+    def _strip_env_whitespace(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
     @property
     def allowed_origins_list(self) -> list[str]:

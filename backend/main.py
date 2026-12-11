@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -16,7 +16,12 @@ from backend.config import settings
 from backend.demo_scenarios import SCENARIOS, SCENARIOS_BY_ID
 from backend.ledger import ledger
 from backend.mcp_server import mcp
-from backend.models import AirlockDecisionRequest, PreflightRequest, WellknownWebhookEvent
+from backend.models import (
+    AirlockDecisionRequest,
+    LedgerSnapshotRequest,
+    PreflightRequest,
+    WellknownWebhookEvent,
+)
 from backend.pipeline import run_preflight, stream_preflight
 from backend.sandcovery_client import sandcovery_client
 from backend.wellknown_client import compute_tool_surface_sha256, wellknown_client
@@ -177,13 +182,25 @@ async def airlock_pending() -> dict[str, Any]:
 
 @app.post("/api/approvals/{receipt_id}")
 async def resolve_approval(receipt_id: str, body: AirlockDecisionRequest) -> dict[str, Any]:
+    if body.ledger_snapshot:
+        ledger.hydrate_receipts(body.ledger_snapshot)
+    if body.receipt_snapshot:
+        ledger.hydrate_receipts([body.receipt_snapshot])
     result = ledger.resolve_airlock(receipt_id, body.decision, body.reviewer, body.note)
     if not result:
         raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
     return result
 
 
+@app.post("/api/airlock/decide")
+async def airlock_decide(body: AirlockDecisionRequest) -> dict[str, Any]:
+    if not body.receipt_id:
+        raise HTTPException(status_code=400, detail="receipt_id is required")
+    return await resolve_approval(body.receipt_id, body)
+
+
 @app.get("/api/ledger")
+@app.get("/api/receipts")
 async def get_ledger(limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
     return {
         "receipts": ledger.list_receipts(limit=limit),
@@ -196,9 +213,30 @@ async def verify_chain_endpoint() -> dict[str, Any]:
     return ledger.verify_chain()
 
 
+@app.post("/api/ledger/verify-chain")
+async def verify_chain_post_endpoint(body: LedgerSnapshotRequest | None = Body(default=None)) -> dict[str, Any]:
+    if body:
+        if body.ledger_snapshot:
+            ledger.hydrate_receipts(body.ledger_snapshot)
+        if body.receipt_snapshot:
+            ledger.hydrate_receipts([body.receipt_snapshot])
+    return ledger.verify_chain()
+
+
 @app.post("/api/ledger/tamper-test")
-async def tamper_test_endpoint(receipt_id: str | None = Query(default=None)) -> dict[str, Any]:
-    return ledger.tamper_test(receipt_id=receipt_id)
+async def tamper_test_endpoint(
+    receipt_id: str | None = Query(default=None),
+    body: LedgerSnapshotRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    target_id = receipt_id
+    if body:
+        if body.ledger_snapshot:
+            ledger.hydrate_receipts(body.ledger_snapshot)
+        if body.receipt_snapshot:
+            ledger.hydrate_receipts([body.receipt_snapshot])
+        if not target_id and body.receipt_id:
+            target_id = body.receipt_id
+    return ledger.tamper_test(receipt_id=target_id)
 
 
 @app.post("/api/ledger/reset")
@@ -223,7 +261,15 @@ async def verify_receipt_endpoint(receipt_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/receipts/{receipt_id}/submit-wellknown")
-async def submit_receipt_to_wellknown(receipt_id: str) -> dict[str, Any]:
+async def submit_receipt_to_wellknown(
+    receipt_id: str,
+    body: LedgerSnapshotRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    if body:
+        if body.ledger_snapshot:
+            ledger.hydrate_receipts(body.ledger_snapshot)
+        if body.receipt_snapshot:
+            ledger.hydrate_receipts([body.receipt_snapshot])
     item = ledger.get_receipt(receipt_id)
     if not item:
         raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
@@ -264,6 +310,7 @@ async def submit_receipt_to_wellknown(receipt_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/wire-frames")
+@app.get("/api/wire-events")
 async def get_wire_frames(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
     return {"frames": ledger.list_wire_frames(limit=limit)}
 

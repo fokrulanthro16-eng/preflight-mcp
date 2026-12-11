@@ -8,10 +8,17 @@ interface CryptoLedgerProps {
   receipts: ReceiptEntry[];
   chain: ChainVerification | null;
   onRefreshLedger: () => Promise<void>;
+  onWellknownSubmitted: (receiptId: string, wellknownReceiptId: string) => void;
   resetTick: number;
 }
 
-export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: CryptoLedgerProps) {
+export function CryptoLedger({
+  receipts,
+  chain,
+  onRefreshLedger,
+  onWellknownSubmitted,
+  resetTick,
+}: CryptoLedgerProps) {
   const [tamperResult, setTamperResult] = useState<TamperTestResult | null>(null);
   const [chainMsg, setChainMsg] = useState<string>("");
   const [submittingId, setSubmittingId] = useState<string | null>(null);
@@ -24,7 +31,10 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
   }, [resetTick]);
 
   const handleVerifyChain = async () => {
-    const res = await fetchJson<ChainVerification>("/api/ledger/verify-chain");
+    const res = await fetchJson<ChainVerification>("/api/ledger/verify-chain", {
+      method: "POST",
+      body: JSON.stringify({ ledger_snapshot: receipts }),
+    });
     setChainMsg(
       res.valid
         ? `CHAIN INTACT: ${res.total_receipts} receipts verified · Head ${res.head_sha256.slice(0, 12)}..`
@@ -34,8 +44,14 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
   };
 
   const handleTamperTest = async () => {
+    const latest = receipts[0] || null;
     const res = await fetchJson<TamperTestResult>("/api/ledger/tamper-test", {
       method: "POST",
+      body: JSON.stringify({
+        receipt_id: latest?.receipt_id || null,
+        receipt_snapshot: latest,
+        ledger_snapshot: receipts,
+      }),
     });
     setTamperResult(res);
   };
@@ -44,6 +60,7 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
     setSubmittingId(receiptId);
     setWkFeedback(null);
     try {
+      const target = receipts.find((r) => r.receipt_id === receiptId) || null;
       const res = await fetchJson<{
         wellknown_submission: {
           ok: boolean;
@@ -52,11 +69,19 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
           response?: { id?: string; note?: string };
           error?: unknown;
         };
-      }>(`/api/receipts/${receiptId}/submit-wellknown`, { method: "POST" });
+      }>(`/api/receipts/${receiptId}/submit-wellknown`, {
+        method: "POST",
+        body: JSON.stringify({
+          receipt_snapshot: target,
+          ledger_snapshot: receipts,
+        }),
+      });
       if (res.wellknown_submission.ok) {
+        const wkId = res.wellknown_submission.response?.id || "ok";
+        onWellknownSubmitted(receiptId, wkId);
         setWkFeedback({
           ok: true,
-          text: `Stored on Wellknown: ${res.wellknown_submission.response?.id || "ok"} (HTTP ${res.wellknown_submission.status_code} in ${res.wellknown_submission.latency_ms ?? 0}ms)`,
+          text: `Stored on Wellknown: ${wkId} (HTTP ${res.wellknown_submission.status_code} in ${res.wellknown_submission.latency_ms ?? 0}ms)`,
         });
       } else {
         setWkFeedback({
@@ -93,7 +118,7 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
           type="button"
           data-testid="tamper-test-btn"
           onClick={handleTamperTest}
-          className="flex items-center justify-center gap-1.5 rounded-md border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#09090B] transition hover:bg-red-50 hover:text-red-700 hover:border-red-200"
+          className="flex items-center justify-center gap-1.5 rounded-md border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#09090B] transition hover:border-red-200 hover:bg-red-50 hover:text-red-700"
         >
           <AlertOctagon className="h-3.5 w-3.5 text-red-600" />
           <span>Tamper Test</span>
@@ -148,10 +173,10 @@ export function CryptoLedger({ receipts, chain, onRefreshLedger, resetTick }: Cr
                 <span
                   className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
                     r.final_decision.includes("ALLOW") || r.final_decision.includes("VERIFIED")
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-700"
                       : r.final_decision.includes("PENDING")
-                      ? "bg-amber-50 text-amber-800 border-amber-200"
-                      : "bg-red-50 text-red-700 border-red-200"
+                      ? "border-amber-200 bg-amber-50 text-amber-800"
+                      : "border-red-200 bg-red-50 text-red-700"
                   }`}
                 >
                   {r.final_decision}

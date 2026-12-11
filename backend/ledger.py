@@ -312,7 +312,8 @@ class AuditLedger:
             "airlock_status": new_status,
             "reviewer": reviewer,
             "note": note,
-            "audit_receipt": audit_entry,
+            "audit_receipt": self.get_receipt(audit_entry["receipt_id"]),
+            "parent_receipt": self.get_receipt(receipt_id),
         }
 
     def set_wellknown_receipt_id(self, receipt_id: str, wellknown_receipt_id: str) -> None:
@@ -534,6 +535,83 @@ class AuditLedger:
                 conn.commit()
             finally:
                 conn.close()
+
+    def get_wire_frames_for_receipt(self, receipt_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM wire_frames WHERE receipt_id = ? ORDER BY id DESC", (receipt_id,)
+                ).fetchall()
+                return [
+                    {
+                        "id": r["id"],
+                        "ts": r["ts"],
+                        "direction": r["direction"],
+                        "method": r["method"],
+                        "rpc_id": r["rpc_id"],
+                        "frame": json.loads(r["frame_json"]),
+                        "receipt_id": r["receipt_id"],
+                    }
+                    for r in rows
+                ]
+            finally:
+                conn.close()
+
+    def hydrate_receipts(self, snapshots: list[dict[str, Any]] | None) -> int:
+        """Re-hydrate missing receipt rows into SQLite WAL from a client session snapshot (serverless split-brain recovery)."""
+        if not snapshots:
+            return 0
+        ordered = sorted(snapshots, key=lambda item: int(item.get("seq") or 0))
+        inserted = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                for item in ordered:
+                    rid = item.get("receipt_id")
+                    payload_obj = item.get("payload")
+                    if not rid or not isinstance(payload_obj, dict):
+                        continue
+                    existing = conn.execute(
+                        "SELECT receipt_id FROM receipts WHERE receipt_id = ?", (rid,)
+                    ).fetchone()
+                    if existing:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO receipts (
+                            receipt_id, created_at, scenario_id, tool_name, target_agent,
+                            final_decision, risk_tier, risk_score, payload_json,
+                            prev_receipt_sha256, receipt_sha256,
+                            airlock_status, airlock_reviewer, airlock_note, wellknown_receipt_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid,
+                            item.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                            item.get("scenario_id"),
+                            item.get("tool_name") or "unknown",
+                            item.get("target_agent") or "unknown",
+                            item.get("final_decision") or "ALLOW",
+                            item.get("risk_tier") or "LOW",
+                            int(item.get("risk_score") or 0),
+                            canonical_json(payload_obj),
+                            item.get("prev_receipt_sha256") or GENESIS_HASH,
+                            item.get("receipt_sha256") or compute_receipt_sha256(
+                                item.get("prev_receipt_sha256") or GENESIS_HASH,
+                                payload_obj,
+                            ),
+                            item.get("airlock_status") or "NOT_REQUIRED",
+                            item.get("airlock_reviewer"),
+                            item.get("airlock_note"),
+                            item.get("wellknown_receipt_id"),
+                        ),
+                    )
+                    inserted += 1
+                conn.commit()
+            finally:
+                conn.close()
+        return inserted
 
     def list_wire_frames(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:

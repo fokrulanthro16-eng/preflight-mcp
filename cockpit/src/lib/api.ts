@@ -86,6 +86,9 @@ export interface PreflightResponse {
   act: SandboxTelemetry;
   stage_latencies_ms: Record<string, number>;
   total_ms: number;
+  receipt?: ReceiptEntry | null;
+  airlock_item?: ReceiptEntry | null;
+  wire_events?: WireFrame[];
 }
 
 export interface ScenarioItem {
