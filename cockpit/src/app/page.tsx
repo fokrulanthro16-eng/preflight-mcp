@@ -50,7 +50,7 @@ function mergeReceipts(local: ReceiptEntry[], remote: ReceiptEntry[]): ReceiptEn
     if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at);
     return b.seq - a.seq;
   });
-  return merged.map((item, idx) => ({ ...item, seq: merged.length - idx }));
+  return merged;
 }
 
 function mergeWireFrames(local: WireFrame[], remote: WireFrame[]): WireFrame[] {
@@ -64,8 +64,12 @@ function mergeWireFrames(local: WireFrame[], remote: WireFrame[]): WireFrame[] {
   return Array.from(map.values()).sort((a, b) => b.ts.localeCompare(a.ts));
 }
 
-function buildChainSummary(receipts: ReceiptEntry[], remoteChain?: ChainVerification | null): ChainVerification {
-  if (remoteChain && remoteChain.total_receipts >= receipts.length) {
+function buildChainSummary(
+  receipts: ReceiptEntry[],
+  remoteChain?: ChainVerification | null,
+  sessionControlled: boolean = false
+): ChainVerification {
+  if (!sessionControlled && remoteChain && remoteChain.total_receipts >= receipts.length) {
     return remoteChain;
   }
   return {
@@ -95,6 +99,7 @@ export default function CockpitPage() {
 
   const receiptsRef = useRef<ReceiptEntry[]>([]);
   const wireFramesRef = useRef<WireFrame[]>([]);
+  const sessionControlledRef = useRef<boolean>(false);
 
   const commitSessionState = useCallback(
     (nextReceipts: ReceiptEntry[], nextWireFrames: WireFrame[], remoteChain?: ChainVerification | null) => {
@@ -103,7 +108,7 @@ export default function CockpitPage() {
       setReceipts(nextReceipts);
       setWireFrames(nextWireFrames);
       setPendingAirlock(nextReceipts.filter((r) => r.airlock_status === "PENDING_HUMAN_APPROVAL"));
-      setChain(buildChainSummary(nextReceipts, remoteChain));
+      setChain(buildChainSummary(nextReceipts, remoteChain, sessionControlledRef.current));
       try {
         sessionStorage.setItem(
           SESSION_LEDGER_KEY,
@@ -123,6 +128,9 @@ export default function CockpitPage() {
       if (raw) {
         const parsed = JSON.parse(raw) as { receipts?: ReceiptEntry[]; wireFrames?: WireFrame[] };
         if (Array.isArray(parsed.receipts) || Array.isArray(parsed.wireFrames)) {
+          if ((parsed.receipts || []).length > 0) {
+            sessionControlledRef.current = true;
+          }
           commitSessionState(parsed.receipts || [], parsed.wireFrames || []);
         }
       }
@@ -132,11 +140,16 @@ export default function CockpitPage() {
   }, [commitSessionState]);
 
   const refreshAll = useCallback(async () => {
+    const fetchLedger = !sessionControlledRef.current;
     const results = await Promise.allSettled([
       fetchJson<HealthStatus>("/api/health"),
       fetchJson<{ scenarios: ScenarioItem[] }>("/api/scenarios"),
-      fetchJson<{ receipts: ReceiptEntry[]; chain: ChainVerification }>("/api/ledger?limit=30"),
-      fetchJson<{ frames: WireFrame[] }>("/api/wire-frames?limit=30"),
+      fetchLedger
+        ? fetchJson<{ receipts: ReceiptEntry[]; chain: ChainVerification }>("/api/ledger?limit=30")
+        : Promise.resolve(null),
+      fetchLedger
+        ? fetchJson<{ frames: WireFrame[] }>("/api/wire-frames?limit=30")
+        : Promise.resolve(null),
     ]);
 
     let remoteChain: ChainVerification | null = null;
@@ -147,13 +160,15 @@ export default function CockpitPage() {
     if (results[1].status === "fulfilled") {
       setScenarios(results[1].value.scenarios || []);
     }
-    const remoteReceipts = results[2].status === "fulfilled" ? results[2].value.receipts || [] : [];
-    if (results[2].status === "fulfilled") {
-      remoteChain = results[2].value.chain;
+    const ledgerVal = results[2].status === "fulfilled" ? results[2].value : null;
+    const framesVal = results[3].status === "fulfilled" ? results[3].value : null;
+    const remoteReceipts = ledgerVal ? ledgerVal.receipts || [] : [];
+    if (ledgerVal) {
+      remoteChain = ledgerVal.chain;
     }
-    const remoteFrames = results[3].status === "fulfilled" ? results[3].value.frames || [] : [];
+    const remoteFrames = framesVal ? framesVal.frames || [] : [];
 
-    // Never overwrite non-empty local session state with empty [] from a cold serverless instance
+    // Never overwrite active session state with stale/empty data from another serverless container
     const mergedReceipts = mergeReceipts(receiptsRef.current, remoteReceipts);
     const mergedFrames = mergeWireFrames(wireFramesRef.current, remoteFrames);
     commitSessionState(mergedReceipts, mergedFrames, remoteChain);
@@ -175,6 +190,7 @@ export default function CockpitPage() {
 
   const handleResetDemo = async () => {
     setResettingDemo(true);
+    sessionControlledRef.current = true;
     try {
       try {
         sessionStorage.removeItem(SESSION_LEDGER_KEY);
@@ -199,6 +215,7 @@ export default function CockpitPage() {
   };
 
   const executePipeline = async (runKey: string, payload: Record<string, unknown>) => {
+    sessionControlledRef.current = true;
     setRunningScenarioId(runKey);
     setActiveScenarioId(runKey);
     setLiveMessage("Starting preflight firewall...");
@@ -298,6 +315,7 @@ export default function CockpitPage() {
     decision: "DENY" | "APPROVE",
     note: string
   ) => {
+    sessionControlledRef.current = true;
     const targetSnapshot = receiptsRef.current.find((r) => r.receipt_id === receiptId) || null;
     const res = await fetchJson<{
       receipt_id: string;

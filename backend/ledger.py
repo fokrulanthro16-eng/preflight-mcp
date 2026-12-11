@@ -573,8 +573,29 @@ class AuditLedger:
                     finally:
                         conn.close()
             return 0
-        ordered = sorted(snapshots, key=lambda item: int(item.get("seq") or 0))
-        genesis_snap = next((s for s in ordered if s.get("prev_receipt_sha256") == GENESIS_HASH), None)
+        # Sort topologically by prev_receipt_sha256 -> receipt_sha256 chain (handles multi-container clock/seq skew)
+        by_prev: dict[str, list[dict[str, Any]]] = {}
+        for s in snapshots:
+            by_prev.setdefault(str(s.get("prev_receipt_sha256") or ""), []).append(s)
+        ordered: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        cursor = GENESIS_HASH
+        while cursor in by_prev:
+            candidates = sorted(by_prev[cursor], key=lambda item: int(item.get("seq") or 0))
+            nxt = next((c for c in candidates if c.get("receipt_id") not in seen_ids), None)
+            if not nxt:
+                break
+            ordered.append(nxt)
+            if nxt.get("receipt_id"):
+                seen_ids.add(str(nxt["receipt_id"]))
+            cursor = str(nxt.get("receipt_sha256") or "")
+        for s in sorted(snapshots, key=lambda item: int(item.get("seq") or 0)):
+            rid_s = str(s.get("receipt_id") or "")
+            if rid_s and rid_s not in seen_ids:
+                ordered.append(s)
+                seen_ids.add(rid_s)
+
+        genesis_snap = ordered[0] if ordered and ordered[0].get("prev_receipt_sha256") == GENESIS_HASH else None
         inserted = 0
         with self._lock:
             conn = self._connect()
