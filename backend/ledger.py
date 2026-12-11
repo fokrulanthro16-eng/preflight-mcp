@@ -558,15 +558,36 @@ class AuditLedger:
             finally:
                 conn.close()
 
-    def hydrate_receipts(self, snapshots: list[dict[str, Any]] | None) -> int:
-        """Re-hydrate missing receipt rows into SQLite WAL from a client session snapshot (serverless split-brain recovery)."""
-        if not snapshots:
+    def hydrate_receipts(self, snapshots: list[dict[str, Any]] | None, reset_if_empty: bool = False) -> int:
+        """Re-hydrate receipt rows into SQLite WAL from a client session snapshot (serverless split-brain recovery)."""
+        if snapshots is None:
+            return 0
+        if len(snapshots) == 0:
+            if reset_if_empty:
+                with self._lock:
+                    conn = self._connect()
+                    try:
+                        conn.execute("DELETE FROM receipts")
+                        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'receipts'")
+                        conn.commit()
+                    finally:
+                        conn.close()
             return 0
         ordered = sorted(snapshots, key=lambda item: int(item.get("seq") or 0))
+        genesis_snap = next((s for s in ordered if s.get("prev_receipt_sha256") == GENESIS_HASH), None)
         inserted = 0
         with self._lock:
             conn = self._connect()
             try:
+                if genesis_snap:
+                    local_first = conn.execute(
+                        "SELECT receipt_id FROM receipts ORDER BY seq ASC LIMIT 1"
+                    ).fetchone()
+                    if local_first and local_first["receipt_id"] != genesis_snap.get("receipt_id"):
+                        # Purge stale /tmp rows from an earlier session on this serverless container
+                        conn.execute("DELETE FROM receipts")
+                        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'receipts'")
+
                 for item in ordered:
                     rid = item.get("receipt_id")
                     payload_obj = item.get("payload")
@@ -576,6 +597,23 @@ class AuditLedger:
                         "SELECT receipt_id FROM receipts WHERE receipt_id = ?", (rid,)
                     ).fetchone()
                     if existing:
+                        conn.execute(
+                            """
+                            UPDATE receipts
+                            SET airlock_status = COALESCE(?, airlock_status),
+                                airlock_reviewer = COALESCE(?, airlock_reviewer),
+                                airlock_note = COALESCE(?, airlock_note),
+                                wellknown_receipt_id = COALESCE(?, wellknown_receipt_id)
+                            WHERE receipt_id = ?
+                            """,
+                            (
+                                item.get("airlock_status"),
+                                item.get("airlock_reviewer"),
+                                item.get("airlock_note"),
+                                item.get("wellknown_receipt_id"),
+                                rid,
+                            ),
+                        )
                         continue
                     conn.execute(
                         """

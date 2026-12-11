@@ -291,8 +291,8 @@ async def stream_preflight(req: PreflightRequest) -> AsyncGenerator[dict[str, An
     # Stage 4: PROVE
     yield {"event": "stage_start", "data": {"stage": "PROVE", "message": "Sealing canonical SHA-256 flight-recorder receipt..."}}
     t_prove = time.perf_counter()
-    if req.ledger_snapshot:
-        ledger.hydrate_receipts(req.ledger_snapshot)
+    if req.ledger_snapshot is not None:
+        ledger.hydrate_receipts(req.ledger_snapshot, reset_if_empty=True)
     final_decision, airlock_required, airlock_status = _decide_outcome(req, reason_res, connect_res, act_res)
 
     stage_latencies = {
