@@ -111,17 +111,17 @@ class WellknownClient:
         try:
             resp = await self._request(
                 "GET",
-                f"{self.base_url}/api/v1/search",
-                params={"q": "mcp", "status": "live", "limit": 1},
+                f"{self.base_url}/api/v1/agents/popcorn-mcp",
             )
             ms = round((time.perf_counter() - t0) * 1000, 1)
             if resp.status_code == 200:
                 data = resp.json()
+                observed = data.get("observed") or {}
                 return {
                     "ok": True,
                     "telemetry_mode": "live",
                     "latency_ms": ms,
-                    "live_total": data.get("total"),
+                    "probe_status": observed.get("status", "live"),
                 }
             return {
                 "ok": False,
@@ -191,21 +191,17 @@ class WellknownClient:
                 return hit
 
         tools_data: dict[str, Any] = {}
-        search_hit: dict[str, Any] = {}
+        agent_data: dict[str, Any] = {}
         tools_status = 0
-        search_status = 0
+        agent_status = 0
         last_error: str | None = None
 
         try:
             import asyncio
 
-            tools_res, search_res = await asyncio.gather(
+            tools_res, agent_res = await asyncio.gather(
                 self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}/tools"),
-                self._request(
-                    "GET",
-                    f"{self.base_url}/api/v1/search",
-                    params={"q": handle_or_id, "status": "live", "limit": 3},
-                ),
+                self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}"),
                 return_exceptions=True,
             )
 
@@ -216,25 +212,17 @@ class WellknownClient:
                 if tools_status == 200:
                     tools_data = tools_res.json()
 
-            if isinstance(search_res, Exception):
-                err_msg = f"{type(search_res).__name__}: {search_res}".strip(": ")
+            if isinstance(agent_res, Exception):
+                err_msg = f"{type(agent_res).__name__}: {agent_res}".strip(": ")
                 last_error = f"{last_error}; {err_msg}" if last_error else err_msg
             else:
-                search_status = search_res.status_code
-                if search_status == 200:
-                    results = search_res.json().get("results") or []
-                    for candidate in results:
-                        if candidate.get("handle") == handle_or_id or candidate.get("id") == handle_or_id:
-                            search_hit = candidate
-                            break
-                    if not search_hit and results:
-                        first = results[0]
-                        if handle_or_id.lower() in str(first.get("handle", "")).lower():
-                            search_hit = first
+                agent_status = agent_res.status_code
+                if agent_status == 200:
+                    agent_data = agent_res.json()
 
             ms = round((time.perf_counter() - t0) * 1000, 1)
 
-            if tools_status == 404 and not search_hit:
+            if tools_status == 404 and agent_status == 404:
                 return {
                     "telemetry_mode": "live",
                     "found": False,
@@ -246,7 +234,7 @@ class WellknownClient:
                     "latency_ms": ms,
                 }
 
-            if not tools_data and not search_hit:
+            if not tools_data and not agent_data:
                 return {
                     "telemetry_mode": "degraded_fallback",
                     "found": False,
@@ -254,16 +242,17 @@ class WellknownClient:
                     "name": handle_or_id,
                     "url": f"{self.base_url}/agents/{handle_or_id}",
                     "status": "degraded",
-                    "error": last_error or f"Wellknown upstream error: tools={tools_status}, search={search_status}",
+                    "error": last_error or f"Wellknown upstream error: tools={tools_status}, agent={agent_status}",
                     "latency_ms": ms,
                 }
 
-            current_surface = tools_data.get("current") or {}
-            tools_list = current_surface.get("tools") or []
+            observed = agent_data.get("observed") or {}
+            current_surface = tools_data.get("current") or observed.get("toolSurface") or {}
+            tools_list = current_surface.get("tools") or observed.get("tools") or []
             authoritative_hash = current_surface.get("hash")
 
-            agent_handle, agent_name = _extract_agent_identity(handle_or_id, search_hit, tools_data)
-            wk_status = search_hit.get("status") or (
+            agent_handle, agent_name = _extract_agent_identity(handle_or_id, agent_data, tools_data)
+            wk_status = observed.get("status") or (
                 "live" if (tools_list or current_surface) else "recently_observed"
             )
             if wk_status == "unknown":
@@ -279,14 +268,14 @@ class WellknownClient:
                 "telemetry_mode": "live",
                 "found": True,
                 "cache_hit": False,
-                "id": tools_data.get("id") or search_hit.get("id"),
+                "id": tools_data.get("id") or agent_data.get("id"),
                 "handle": agent_handle,
                 "name": agent_name,
                 "url": f"{self.base_url}/agents/{agent_handle}",
                 "status": wk_status,
-                "status_reason": search_hit.get("statusReason")
+                "status_reason": observed.get("statusReason")
                 or f"Verified live on Wellknown ({agent_handle}, {len(tools_list)} tools)",
-                "last_ok_at": search_hit.get("lastObservedOkAt") or current_surface.get("lastSeenAt"),
+                "last_ok_at": observed.get("lastOkAt") or current_surface.get("lastSeenAt"),
                 "schema_sha256": authoritative_hash,
                 "tool_count": current_surface.get("toolCount", len(tools_list)),
                 "tools": tools_list,
