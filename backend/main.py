@@ -325,8 +325,8 @@ async def wellknown_search(
 
 
 @app.get("/api/wellknown/probe/{handle}")
-async def wellknown_probe(handle: str) -> dict[str, Any]:
-    return await wellknown_client.probe_agent(handle)
+async def wellknown_probe(handle: str, bypass_cache: bool = Query(default=False)) -> dict[str, Any]:
+    return await wellknown_client.probe_agent(handle, bypass_cache=bypass_cache)
 
 
 @app.post("/api/webhooks/wellknown")

@@ -8,12 +8,11 @@ import threading
 import time
 from typing import Any
 
-import anyio
 import httpx
 
 from backend.config import settings
 
-WELLKNOWN_TIMEOUT_SECONDS = 12.0
+WELLKNOWN_TIMEOUT_SECONDS = 5.5
 WELLKNOWN_SUBMIT_TIMEOUT_SECONDS = 15.0
 LIVE_CACHE_TTL_SECONDS = 120.0
 
@@ -59,24 +58,13 @@ def _extract_agent_identity(
 
 
 class WellknownClient:
-    """Thread-safe pooled client for Wellknown live agent index & receipt attestation."""
+    """Async client for Wellknown live agent index & receipt attestation (serverless-safe)."""
 
     def __init__(self) -> None:
         self.base_url = settings.WELLKNOWN_BASE_URL.rstrip("/")
         self.api_key = settings.WELLKNOWN_API_KEY
         self._lock = threading.Lock()
-        self._client: httpx.Client | None = None
         self._probe_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-
-    def _get_client(self) -> httpx.Client:
-        with self._lock:
-            if self._client is None or self._client.is_closed:
-                self._client = httpx.Client(
-                    timeout=WELLKNOWN_TIMEOUT_SECONDS,
-                    follow_redirects=True,
-                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-                )
-            return self._client
 
     def _headers(self, include_content_type: bool = False) -> dict[str, str]:
         headers = {
@@ -98,13 +86,19 @@ class WellknownClient:
         json_body: dict[str, Any] | None = None,
         timeout: float = WELLKNOWN_TIMEOUT_SECONDS,
     ) -> httpx.Response:
-        client = self._get_client()
         headers = self._headers(include_content_type=json_body is not None)
-
-        def _do() -> httpx.Response:
-            return client.request(method, url, params=params, json=json_body, headers=headers, timeout=timeout)
-
-        return await anyio.to_thread.run_sync(_do)
+        attempts = 2 if method.upper() == "GET" else 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                    return await client.request(method, url, params=params, json=json_body, headers=headers)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     async def check_health(self) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -180,15 +174,16 @@ class WellknownClient:
             }
 
     async def probe_agent(self, handle_or_id: str, bypass_cache: bool = False) -> dict[str, Any]:
-        """Fetch live agent tool surface and search metadata in parallel, with 120s TTL live-only cache."""
+        """Fetch live agent record (and /tools only if needed), with 120s TTL live-only cache."""
         t0 = time.perf_counter()
         if not bypass_cache:
-            cached = self._probe_cache.get(handle_or_id)
-            if cached and (time.monotonic() - cached[0]) < LIVE_CACHE_TTL_SECONDS:
-                hit = dict(cached[1])
-                hit["cache_hit"] = True
-                hit["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-                return hit
+            with self._lock:
+                cached = self._probe_cache.get(handle_or_id)
+                if cached and (time.monotonic() - cached[0]) < LIVE_CACHE_TTL_SECONDS:
+                    hit = dict(cached[1])
+                    hit["cache_hit"] = True
+                    hit["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                    return hit
 
         tools_data: dict[str, Any] = {}
         agent_data: dict[str, Any] = {}
@@ -197,32 +192,30 @@ class WellknownClient:
         last_error: str | None = None
 
         try:
-            import asyncio
-
-            tools_res, agent_res = await asyncio.gather(
-                self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}/tools"),
-                self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}"),
-                return_exceptions=True,
-            )
-
-            if isinstance(tools_res, Exception):
-                last_error = f"{type(tools_res).__name__}: {tools_res}".strip(": ")
-            else:
-                tools_status = tools_res.status_code
-                if tools_status == 200:
-                    tools_data = tools_res.json()
-
-            if isinstance(agent_res, Exception):
-                err_msg = f"{type(agent_res).__name__}: {agent_res}".strip(": ")
-                last_error = f"{last_error}; {err_msg}" if last_error else err_msg
-            else:
+            try:
+                agent_res = await self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}")
                 agent_status = agent_res.status_code
                 if agent_status == 200:
                     agent_data = agent_res.json()
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}".strip(": ")
+
+            # Only fetch /tools if /agents/{handle} did not already supply toolSurface/tools
+            observed_preview = agent_data.get("observed") or {}
+            surface_preview = observed_preview.get("toolSurface") or {}
+            if not surface_preview and not observed_preview.get("tools") and agent_status != 404:
+                try:
+                    tools_res = await self._request("GET", f"{self.base_url}/api/v1/agents/{handle_or_id}/tools")
+                    tools_status = tools_res.status_code
+                    if tools_status == 200:
+                        tools_data = tools_res.json()
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}".strip(": ")
+                    last_error = f"{last_error}; {err_msg}" if last_error else err_msg
 
             ms = round((time.perf_counter() - t0) * 1000, 1)
 
-            if tools_status == 404 and agent_status == 404:
+            if agent_status == 404 and (tools_status in (0, 404)):
                 return {
                     "telemetry_mode": "live",
                     "found": False,
@@ -242,7 +235,7 @@ class WellknownClient:
                     "name": handle_or_id,
                     "url": f"{self.base_url}/agents/{handle_or_id}",
                     "status": "degraded",
-                    "error": last_error or f"Wellknown upstream error: tools={tools_status}, agent={agent_status}",
+                    "error": last_error or f"Wellknown upstream error: agent={agent_status}, tools={tools_status}",
                     "latency_ms": ms,
                 }
 
@@ -282,7 +275,8 @@ class WellknownClient:
                 "hidden_text_findings": hidden_findings,
                 "latency_ms": ms,
             }
-            self._probe_cache[handle_or_id] = (time.monotonic(), result)
+            with self._lock:
+                self._probe_cache[handle_or_id] = (time.monotonic(), result)
             return dict(result)
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000, 1)
