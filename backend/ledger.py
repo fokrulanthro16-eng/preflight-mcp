@@ -340,6 +340,7 @@ class AuditLedger:
             "risk_tier": row["risk_tier"],
             "risk_score": row["risk_score"],
             "payload": json.loads(row["payload_json"]),
+            "payload_json": row["payload_json"],
             "prev_receipt_sha256": row["prev_receipt_sha256"],
             "receipt_sha256": row["receipt_sha256"],
             "airlock_status": row["airlock_status"],
@@ -611,8 +612,21 @@ class AuditLedger:
 
                 for item in ordered:
                     rid = item.get("receipt_id")
+                    raw_payload_json = item.get("payload_json")
                     payload_obj = item.get("payload")
-                    if not rid or not isinstance(payload_obj, dict):
+                    if not rid:
+                        continue
+                    if isinstance(raw_payload_json, str) and raw_payload_json.strip():
+                        payload_str = raw_payload_json
+                        if not isinstance(payload_obj, dict):
+                            try:
+                                parsed = json.loads(raw_payload_json)
+                                payload_obj = parsed if isinstance(parsed, dict) else {}
+                            except Exception:
+                                continue
+                    elif isinstance(payload_obj, dict):
+                        payload_str = canonical_json(payload_obj)
+                    else:
                         continue
                     existing = conn.execute(
                         "SELECT receipt_id FROM receipts WHERE receipt_id = ?", (rid,)
@@ -654,7 +668,7 @@ class AuditLedger:
                             item.get("final_decision") or "ALLOW",
                             item.get("risk_tier") or "LOW",
                             int(item.get("risk_score") or 0),
-                            canonical_json(payload_obj),
+                            payload_str,
                             item.get("prev_receipt_sha256") or GENESIS_HASH,
                             item.get("receipt_sha256") or compute_receipt_sha256(
                                 item.get("prev_receipt_sha256") or GENESIS_HASH,

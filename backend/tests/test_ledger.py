@@ -52,3 +52,28 @@ def test_hash_chain_and_in_memory_tamper_detection(tmp_path: Path):
     assert resolved["airlock_status"] == "DENIED_AND_QUARANTINED"
     assert test_ledger.list_pending_airlock() == []
     assert test_ledger.verify_chain()["valid"] is True
+
+
+def test_hydrate_preserves_float_precision_via_payload_json(tmp_path: Path):
+    src = AuditLedger(db_path=tmp_path / "src.db")
+    dst = AuditLedger(db_path=tmp_path / "dst.db")
+
+    r1 = src.append_receipt(
+        scenario_id="safe_wellknown_read",
+        tool_name="read_wellknown_status",
+        target_agent="popcorn-mcp",
+        final_decision="ALLOW",
+        risk_tier="LOW",
+        risk_score=8,
+        payload={"latency_ms": 1200.0, "stage_latencies_ms": {"REASON": 0.0, "CONNECT": 450.0}},
+    )
+    snap = src.get_receipt(r1["receipt_id"])
+    assert snap is not None
+    # Simulate browser JSON.parse/stringify turning 1200.0 -> 1200 in parsed `payload`
+    snap["payload"]["latency_ms"] = 1200
+    snap["payload"]["stage_latencies_ms"]["REASON"] = 0
+    snap["payload"]["stage_latencies_ms"]["CONNECT"] = 450
+
+    inserted = dst.hydrate_receipts([snap])
+    assert inserted == 1
+    assert dst.verify_chain()["valid"] is True
