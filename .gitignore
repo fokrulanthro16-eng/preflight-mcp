@@ -29,3 +29,6 @@ screenshots/
 !docs/*.png
 .DS_Store
 Thumbs.db
+
+.vercel
+.env*
