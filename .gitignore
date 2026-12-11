@@ -25,6 +25,7 @@ npm-debug.log*
 
 # QA / Screenshots / Scratch
 screenshots/
-*.png
+!docs/
+!docs/*.png
 .DS_Store
 Thumbs.db
